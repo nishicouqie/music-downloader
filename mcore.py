@@ -155,6 +155,7 @@ DEFAULT_CONFIG = {
     "writeLrc": True,
     "embedLyrics": True,
     "embedCover": True,
+    "browserBridge": True,    # 允许浏览器扩展把歌递过来（只监听 127.0.0.1）
 }
 
 
@@ -216,16 +217,6 @@ class Config:
             if c.get("enabled") and c.get("value"):
                 return normalize_cookie(c["value"])
         return ""
-
-    def cookie_candidates(self):
-        """返回 [(名称, cookie头)]，按启用顺序，active 优先"""
-        out, act = [], self.data.get("activeCookieId")
-        items = [c for c in self.cookie_list()
-                 if c.get("enabled") and c.get("value")]
-        items.sort(key=lambda c: 0 if c["id"] == act else 1)
-        for c in items:
-            out.append((c.get("name") or "未命名", normalize_cookie(c["value"])))
-        return out
 
 
 # ============================================================ 搜索
@@ -593,6 +584,168 @@ def aggregator_url(song_id, br):
     return d.get("url"), d.get("br"), d.get("size")
 
 
+# ---------------------------------------------------------------- Meting
+
+METING_INSTANCES = (
+    "https://api.qijieya.cn/meting/",
+)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """不让 urllib 自动跟随 302，好把 Location 抠出来当直链用"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_no_redirect_opener = urllib.request.build_opener(_NoRedirect)
+
+# 低于这个字节数就认为是「试听片段」而不是整首歌。
+# 实测有的 Meting 实例对 VIP 曲会静默返回 30 秒试听（481,115 字节），
+# 而正常歌曲即使很短也在几 MB 以上。
+PREVIEW_LIMIT = 1500 * 1024
+
+
+def _head_size(url, timeout=15):
+    """尽力取 Content-Length；取不到返回 0（此时不做判断，放行）"""
+    for method in ("HEAD", "GET"):
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": UA, "Accept": "*/*"}, method=method)
+            if method == "GET":
+                req.add_header("Range", "bytes=0-0")
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                n = int(r.headers.get("Content-Length") or 0)
+                if n <= 0 and method == "GET":
+                    cr = r.headers.get("Content-Range") or ""
+                    m = re.search(r"/(\d+)$", cr)
+                    if m:
+                        n = int(m.group(1))
+                if n > 0:
+                    return n
+        except Exception:                                  # noqa: BLE001
+            continue
+    return 0
+
+
+def meting_url(song_id, br=999, timeout=25, min_size=PREVIEW_LIMIT):
+    """Meting 实例：请求后返回 302，Location 就是网易云 CDN 直链。
+
+    实测（2026-12）br=999 给真 FLAC（VIP 曲也能取），br=320 给真 320K MP3。
+    不需要任何 cookie。它不支持搜索，但搜索本来就走网易云自己的接口。
+
+    min_size: 若取到的文件明显小于这个值，说明是「试听片段」，
+              直接放弃（返回 None），让调用方继续降级——否则用户会
+              拿到 30 秒残片却以为是整首。
+    """
+    for base in METING_INSTANCES:
+        url = f"{base}?server=netease&type=url&id={song_id}&br={br}"
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": UA, "Accept": "*/*",
+                "Referer": "https://music.163.com/"})
+            loc = None
+            try:
+                r = _no_redirect_opener.open(req, timeout=timeout)
+                loc = r.headers.get("Location")
+            except urllib.error.HTTPError as e:
+                if e.code in (301, 302, 303, 307, 308):
+                    loc = e.headers.get("Location")
+            if not loc or not loc.startswith("http"):
+                continue
+            if min_size and min_size > 0:
+                n = _head_size(loc)
+                if 0 < n < min_size:
+                    continue        # 试听片段，换下一个通道
+            return loc
+        except Exception:                                  # noqa: BLE001
+            continue
+    return None
+
+
+# ---------------------------------------------------------------- 酷我
+
+KUWO_SEARCH = "http://search.kuwo.cn/r.s"
+KUWO_ANTI = "http://antiserver.kuwo.cn/anti.s"
+
+
+def kuwo_search(keyword, limit=8):
+    """酷我搜索。返回的是**单引号伪 JSON**，先尝试按 Python 字面量解析，
+    失败再退回正则抽字段。"""
+    q = urllib.parse.urlencode({
+        "all": keyword, "ft": "music", "itemset": "web_2013",
+        "client": "kt", "pn": "0", "rn": str(limit),
+        "rformat": "json", "encoding": "utf8"})
+    raw = http_bytes(f"{KUWO_SEARCH}?{q}", referer="http://www.kuwo.cn/",
+                     retries=2, timeout=25).decode("utf-8", "replace")
+
+    blocks = None
+    try:
+        import ast
+        fixed = re.sub(r"\bnull\b", "None", raw)
+        fixed = re.sub(r"\btrue\b", "True", fixed)
+        fixed = re.sub(r"\bfalse\b", "False", fixed)
+        data = ast.literal_eval(fixed)
+        blocks = data.get("abslist") or []
+    except Exception:                                      # noqa: BLE001
+        blocks = None
+
+    out = []
+    if blocks:
+        for b in blocks:
+            rid = str(b.get("DC_TARGETID") or "")
+            if rid:
+                out.append({"rid": rid,
+                            "name": html.unescape(str(b.get("NAME") or "")),
+                            "artist": html.unescape(str(b.get("ARTIST") or "")),
+                            "album": html.unescape(str(b.get("ALBUM") or ""))})
+        return out
+
+    for blk in re.findall(r"'DC_TARGETID'.*?(?='DC_TARGETID'|\Z)", raw):
+        rid = re.search(r"'DC_TARGETID':\s*'?(\d+)", blk)
+        if not rid:
+            continue
+        name = re.search(r"'NAME':\s*'([^']*)'", blk)
+        artist = re.search(r"'ARTIST':\s*'([^']*)'", blk)
+        album = re.search(r"'ALBUM':\s*'([^']*)'", blk)
+        out.append({"rid": rid.group(1),
+                    "name": html.unescape(name.group(1)) if name else "",
+                    "artist": html.unescape(artist.group(1)) if artist else "",
+                    "album": html.unescape(album.group(1)) if album else ""})
+    return out
+
+
+def kuwo_url(rid):
+    """酷我 antiserver：完全免鉴权，但服务端只给 128K MP3（br 参数无效）。"""
+    q = urllib.parse.urlencode({
+        "type": "convert_url3", "rid": f"MUSIC_{rid}",
+        "format": "mp3", "response": "url", "br": "128kmp3"})
+    txt = http_bytes(f"{KUWO_ANTI}?{q}", referer="http://www.kuwo.cn/",
+                     retries=2, timeout=25).decode("utf-8", "replace").strip()
+    if txt.startswith("http"):
+        return txt
+    try:
+        return json.loads(txt).get("url") or ""
+    except Exception:                                      # noqa: BLE001
+        return ""
+
+
+def kuwo_find(keyword):
+    """在酷我里找到最匹配的一首，返回 (rid, 说明) 或 (None, 原因)"""
+    rows = kuwo_search(keyword)
+    if not rows:
+        return None, "酷我无搜索结果"
+    best, best_sc = None, 0.0
+    for r in rows:
+        sc = sim(keyword.split()[0], r["name"]) * 0.7 + \
+             sim(keyword, r["name"] + " " + r["artist"]) * 0.3
+        if sc > best_sc:
+            best, best_sc = r, sc
+    if not best:
+        return None, "酷我没有匹配结果"
+    return best["rid"], f"{best['name']} - {best['artist']}"
+
+
 def gequbao_url(keyword):
     """gequbao 兜底。实测只给酷我 128kbps。"""
     import http.cookiejar
@@ -641,10 +794,19 @@ def gequbao_url(keyword):
                      code="GEQUBAO_DENIED")
 
 
-def resolve_audio(song_id, want, cfg, cookie="", log=None):
-    """三级通道取直链。
+def resolve_audio(song_id, want, cfg, cookie="", log=None, keyword=""):
+    """多级通道取直链，按顺序降级。
 
     want: 'flac' | 'mp3'
+    keyword: "歌名 歌手"，gequbao / 酷我兜底要靠它搜索（只传 ID 是搜不到的）
+
+    通道优先级：
+      1) 官方 VIP cookie   最合规，需要用户自己的账号
+      2) Meting 实例       免 cookie，实测能取 VIP 曲的无损
+      3) gdstudio 聚合      2026-12 起返回 503，保留占位以便恢复
+      4) gequbao           128K
+      5) 酷我 antiserver    128K，几乎不会挂
+
     返回 dict(url, ext, level_cn, br, size, channel)
     """
     def say(msg):
@@ -679,8 +841,30 @@ def resolve_audio(song_id, want, cfg, cookie="", log=None):
     elif not cookie and order == "official_first":
         errors.append("官方通道：未配置 VIP Cookie，已跳过")
 
-    # ---- 2) 聚合接口 ----
+    # ---- 2) Meting 实例（当前主力）----
     br = 999 if want == "flac" else 320
+    try:
+        u = meting_url(song_id, br)
+        if u:
+            return {"url": u, "ext": want,
+                    "level_cn": ("无损 FLAC" if want == "flac" else "320K MP3"),
+                    "br": 0, "size": 0, "channel": "meting"}
+        if want == "flac":
+            # 无损拿不到（可能只有试听片段），退一步试 320K MP3，
+            # 总比掉到 128K 的兜底源强
+            errors.append("Meting：无损不可用（或只有试听片段），降级试 320K")
+            u = meting_url(song_id, 320)
+            if u:
+                return {"url": u, "ext": "mp3", "level_cn": "320K MP3",
+                        "br": 0, "size": 0, "channel": "meting"}
+            errors.append("Meting：320K 也没取到")
+        else:
+            errors.append("Meting：该曲没有这个音质的直链")
+    except Exception as e:                                 # noqa: BLE001
+        errors.append(f"Meting：{e}")
+    say("Meting 未取到，尝试聚合接口…")
+
+    # ---- 3) gdstudio 聚合 ----
     try:
         u, real_br, size = aggregator_url(song_id, br)
         if u:
@@ -692,19 +876,40 @@ def resolve_audio(song_id, want, cfg, cookie="", log=None):
         errors.append("聚合接口：该曲没有这个音质的直链")
     except MusicError as e:
         errors.append(f"聚合接口：{e.message}")
-    say("聚合接口未取到，尝试 gequbao 兜底…")
+    say("聚合接口未取到，尝试 gequbao…")
 
-    # ---- 3) gequbao 兜底（只有 mp3）----
-    try:
-        u, note, _ = gequbao_url(f"{song_id}")
-        return {"url": u, "ext": "mp3", "level_cn": note, "br": 0,
-                "size": 0, "channel": "gequbao"}
-    except MusicError as e:
-        errors.append(f"gequbao：{e.message}")
+    # ---- 4) gequbao（128K）----
+    if keyword:
+        try:
+            u, note, _ = gequbao_url(keyword)
+            return {"url": u, "ext": "mp3", "level_cn": note, "br": 0,
+                    "size": 0, "channel": "gequbao"}
+        except MusicError as e:
+            errors.append(f"gequbao：{e.message}")
+    else:
+        errors.append("gequbao：没有搜索关键词，已跳过")
+    say("gequbao 未取到，尝试酷我兜底…")
+
+    # ---- 5) 酷我 antiserver（128K，最抗打）----
+    if keyword:
+        try:
+            rid, desc = kuwo_find(keyword)
+            if rid:
+                u = kuwo_url(rid)
+                if u:
+                    return {"url": u, "ext": "mp3", "level_cn": "酷我 128K",
+                            "br": 0, "size": 0, "channel": "kuwo"}
+                errors.append("酷我：拿到 rid 但换不出直链")
+            else:
+                errors.append(f"酷我：{desc}")
+        except Exception as e:                             # noqa: BLE001
+            errors.append(f"酷我：{e}")
+    else:
+        errors.append("酷我：没有搜索关键词，已跳过")
 
     raise MusicError(
         "所有音源通道都没能取到直链",
-        hint="歌曲可能需要单曲购买，或三个数据源同时故障。可到设置里检查 Cookie。",
+        hint="歌曲可能需要单曲购买，或几个数据源同时故障。可到设置里检查 Cookie。",
         code="NO_SOURCE", detail="\n".join(errors))
 
 
@@ -832,6 +1037,8 @@ def tag_flac(path, meta, cover, cover_mime, lrc_text, lrc_orig):
         f["GENRE"] = meta["genre"]
     if meta["comment"]:
         f["COMMENT"] = meta["comment"]
+    if meta.get("source"):
+        f["SOURCE"] = meta["source"]
     if lrc_text:
         f["LYRICS"] = lrc_text
         f["UNSYNCEDLYRICS"] = lrc_text
@@ -889,10 +1096,51 @@ class Job:
         self.cancel = threading.Event()
         self.files = []
         self.status = "pending"
+        # 下面几项是为了让浏览器扩展也能查到进度（bridge 用）
+        self.stage_text = ""
+        self.progress = {"done": 0, "total": 0, "speed": 0}
+        self.error = None
+        self.channel = ""
+        self.level = ""
 
     def _ev(self, **kw):
         kw["jobId"] = self.id
+        t = kw.get("type")
+        try:
+            if t == "progress":
+                self.progress = {"done": kw.get("done") or 0,
+                                 "total": kw.get("total") or 0,
+                                 "speed": kw.get("speed") or 0}
+            elif t == "stage":
+                self.stage_text = kw.get("text") or ""
+            elif t == "status":
+                if kw.get("status"):
+                    self.status = kw["status"]
+                if kw.get("error"):
+                    self.error = kw["error"]
+            elif t == "channel":
+                info = kw.get("info") or {}
+                self.channel = info.get("channel") or ""
+                self.level = info.get("level") or ""
+        except Exception:                              # noqa: BLE001
+            pass
         self.emit(kw)
+
+    def snapshot(self):
+        """给浏览器扩展查进度用的快照"""
+        return {
+            "jobId": self.id,
+            "songId": str(self.song.get("id") or ""),
+            "title": str(self.song.get("title") or ""),
+            "artist": str(self.song.get("artist") or ""),
+            "status": self.status,
+            "stage": self.stage_text,
+            "progress": self.progress,
+            "files": [str(f) for f in self.files],
+            "channel": self.channel,
+            "level": self.level,
+            "error": self.error,
+        }
 
     def stage(self, text, step=None, total_steps=None):
         self._ev(type="stage", text=text, step=step, totalSteps=total_steps)
@@ -910,6 +1158,10 @@ class Job:
             # 1) 元数据
             self.stage("获取歌曲信息…", 1, 6)
             detail = song_detail(sid)
+            # 协议拉起时 song 里只有 id，把真实歌名回填，
+            # 这样扩展查进度时卡片上才有标题
+            self.song["title"] = detail["title"]
+            self.song["artist"] = detail["artist"]
             self._ev(type="meta", meta={
                 "title": detail["title"], "artist": detail["artist"],
                 "album": detail["album"], "cover": detail["cover"],
@@ -976,6 +1228,7 @@ class Job:
                 self.stage(f"解析 {want.upper()} 音源…", 5, 6 + len(wants))
                 res = resolve_audio(sid, want, cfg,
                                     cookie=cfg.active_cookie(),
+                                    keyword=f"{detail['title']} {detail['artist']}",
                                     log=lambda m: self.warn(m))
                 ext = res["ext"]
                 dest = outdir / f"{stem}.{ext}"
@@ -1000,8 +1253,9 @@ class Job:
                                   cookie=cfg.active_cookie() if res["channel"] == "official" else None,
                                   on_progress=prog, cancel=self.cancel)
 
-                # 6) 打标签
+                # 6) 打标签（把实际走的音源通道记进 TXXX:SOURCE）
                 self.stage(f"写入标签与封面（{ext.upper()}）…", 6, 6 + len(wants))
+                meta["source"] = f"music.163.com / {res['channel']}"
                 try:
                     if ext == "mp3":
                         tag_mp3(dest, meta, cover, cover_mime, lrc, sylt)

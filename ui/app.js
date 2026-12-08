@@ -91,6 +91,15 @@ function fmtDur(ms) {
   return String(Math.floor(t / 60)).padStart(2, '0') + ':' +
          String(t % 60).padStart(2, '0');
 }
+/* 音源通道的中文名 */
+const CH_CN = {
+  official: '官方通道',
+  meting: 'Meting 镜像',
+  aggregator: '聚合接口',
+  gequbao: 'gequbao 兜底',
+  kuwo: '酷我兜底',
+};
+
 function basename(p) { return String(p || '').split(/[\\/]/).pop(); }
 
 function toast(msg, kind = '', ms = 3200) {
@@ -139,6 +148,7 @@ function syncUIFromSettings() {
   $('#setCover').checked = d.embedCover !== false;
   $('#setLyrics').checked = d.embedLyrics !== false;
   $('#setLrc').checked = d.writeLrc !== false;
+    $('#setBridge').checked = d.browserBridge !== false;
   renderCookieList();
 }
 
@@ -424,6 +434,14 @@ function updateJobCount() {
 
 /* ---------------- 事件处理 ---------------- */
 pushHandler = function (evt) {
+  // 浏览器扩展（本地接口）发起的任务：界面还不知道它，先建出来
+  if (evt && evt.type === 'job-new') {
+    if (!S.jobs.has(evt.jobId)) {
+      createJob(evt.jobId, evt.song || {});
+      updateJobCount();
+    }
+    return;
+  }
   const j = S.jobs.get(evt.jobId);
   if (!j) return;
   const { data, refs } = j;
@@ -557,7 +575,7 @@ function renderFiles(j) {
     const tags = [];
     if (f.cover) tags.push(`<span class="tg">${I.tag}封面 ${esc(f.cover)}</span>`);
     if (f.lyricLines) tags.push(`<span class="tg">${I.tag}歌词 ${f.lyricLines} 行时间轴</span>`);
-    tags.push(`<span class="tg">${I.tag}${esc(f.channel === 'official' ? '官方通道' : f.channel === 'aggregator' ? '聚合接口' : 'gequbao 兜底')}</span>`);
+    tags.push(`<span class="tg">${I.tag}${esc(CH_CN[f.channel] || f.channel)}</span>`);
     return `<div class="file-row">
         <span class="file-ext ${esc(f.ext)}">${esc(f.ext.toUpperCase())}</span>
         <div class="file-info">
@@ -759,6 +777,7 @@ async function saveSettings() {
     embedCover: $('#setCover').checked,
     embedLyrics: $('#setLyrics').checked,
     writeLrc: $('#setLrc').checked,
+      browserBridge: $('#setBridge').checked,
   };
   const r = await call('save_settings', patch);
   if (!r.ok) { toast(r.error.message, 'err'); return; }

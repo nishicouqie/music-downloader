@@ -61,8 +61,9 @@ def make_emitter():
         elif t == "cover":
             log(f"封面：{evt['info']['desc']}（{evt['info']['kb']} KB）", "ok")
         elif t == "channel":
-            ch = {"official": "官方 VIP 通道", "aggregator": "聚合接口",
-                  "gequbao": "gequbao 兜底"}.get(evt["info"]["channel"], "?")
+            ch = {"official": "官方 VIP 通道", "meting": "Meting 镜像",
+                  "aggregator": "聚合接口", "gequbao": "gequbao 兜底",
+                  "kuwo": "酷我兜底"}.get(evt["info"]["channel"], "?")
             log(f"音源通道：{ch}｜{evt['info']['level']}", "ok")
         elif t == "progress":
             now = time.time()

@@ -103,7 +103,7 @@
     </section>
 
     <footer class="foot">
-      音源：网易云官方 VIP 通道 → 聚合接口 → gequbao 兜底　·　标签写入由内置引擎完成，无需 Mp3tag
+      音源：官方 VIP 通道 → Meting 镜像 → 聚合接口 → gequbao → 酷我，逐级自动降级　·　标签写入由内置引擎完成，无需 Mp3tag
     </footer>
   </main>
 </div>
@@ -203,6 +203,19 @@
         <label class="switch"><input type="checkbox" id="setCover"><span></span>内嵌封面</label>
         <label class="switch"><input type="checkbox" id="setLyrics"><span></span>内嵌歌词（含时间轴）</label>
         <label class="switch"><input type="checkbox" id="setLrc"><span></span>另外生成同名 .lrc 文件</label>
+      </div>
+
+      <!-- ---- 浏览器联动 ---- -->
+      <div class="field-group">
+        <div class="group-title">浏览器联动</div>
+        <label class="switch">
+          <input type="checkbox" id="setBridge"><span></span>允许浏览器扩展把歌递过来
+        </label>
+        <div class="field-hint">
+          开启后本程序会在 <code>127.0.0.1:8765</code> 上开一个<b>只监听本机</b>的小接口，
+          供「网易云音乐 · 解锁 + 下载」扩展使用。不接受局域网或外网访问。<br>
+          <span class="dim">改完需要重启本程序才会生效。</span>
+        </div>
       </div>
 
     </div>

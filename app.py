@@ -20,6 +20,7 @@ import threading
 import time
 import traceback
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -28,7 +29,7 @@ import mcore as M
 from mcore import Config, Job, MusicError
 
 APP_DIR = Path(__file__).resolve().parent
-VERSION = "2.0"
+VERSION = "2.8"
 
 
 def _res_dir():
@@ -65,6 +66,22 @@ class Bus:
         with self.lock:
             if q in self.subs:
                 self.subs.remove(q)
+
+    def show_window(self):
+        """把被隐藏的窗口显示出来（静默启动后，用户双击 exe 就能唤回）"""
+        w = self.window
+        if w is None:
+            return False
+        try:
+            w.show()
+            try:
+                w.on_top = True
+                w.on_top = False
+            except Exception:                       # noqa: BLE001
+                pass
+            return True
+        except Exception:                           # noqa: BLE001
+            return False
 
     def push(self, evt):
         if self.mode == "webview" and self.window is not None:
@@ -231,7 +248,7 @@ class Api:
                 "hint": "稍后重试", "detail": traceback.format_exc()[-600:]}}
 
     # ---------- 下载 ----------
-    def start_download(self, song):
+    def start_download(self, song, from_bridge=False):
         try:
             song = dict(song or {})
             if not song.get("id"):
@@ -240,18 +257,39 @@ class Api:
             job = Job(jid, song, self.cfg, BUS.push)
             with self.lock:
                 self.jobs[jid] = job
+            # 浏览器扩展发起时，先让界面知道有这么个任务，否则界面会把
+            # 后续所有进度事件当成「不认识的 jobId」直接丢掉。
+            if from_bridge:
+                try:
+                    BUS.push({"type": "job-new", "jobId": jid,
+                              "song": {"id": song.get("id"),
+                                       "title": song.get("title") or "",
+                                       "artist": song.get("artist") or ""}})
+                except Exception:                      # noqa: BLE001
+                    pass
             threading.Thread(target=job.run, daemon=True).start()
             return {"ok": True, "jobId": jid}
         except Exception as e:                         # noqa: BLE001
             return {"ok": False, "error": {"message": f"启动失败：{e}"}}
 
-    def cancel_job(self, jid):
+    def job_snapshot(self, job_id=None, song_id=None):
+        """给浏览器扩展查进度。job_id 优先，否则按歌曲 ID 找最近一个。"""
         with self.lock:
-            job = self.jobs.get(jid)
-        if job:
-            job.cancel.set()
-            return {"ok": True}
-        return {"ok": False, "error": {"message": "任务不存在或已结束"}}
+            if job_id:
+                job = self.jobs.get(job_id)
+            elif song_id:
+                job = None
+                for j in self.jobs.values():
+                    if str(j.song.get("id")) == str(song_id):
+                        job = j                       # 取最后一个（最近的）
+            else:
+                job = None
+        return job.snapshot() if job else None
+
+    def jobs_snapshot(self, limit=20):
+        with self.lock:
+            items = list(self.jobs.values())[-limit:]
+        return [j.snapshot() for j in items]
 
     def probe_file(self, path):
         try:
@@ -273,13 +311,6 @@ class Api:
                 os.startfile(str(p))                   # noqa: S606
             else:
                 return {"ok": False, "error": {"message": "路径不存在"}}
-            return {"ok": True}
-        except Exception as e:                         # noqa: BLE001
-            return {"ok": False, "error": {"message": str(e)}}
-
-    def open_file(self, path):
-        try:
-            os.startfile(str(path))                    # noqa: S606
             return {"ok": True}
         except Exception as e:                         # noqa: BLE001
             return {"ok": False, "error": {"message": str(e)}}
@@ -402,8 +433,274 @@ class Handler(BaseHTTPRequestHandler):
                 "detail": traceback.format_exc()[-600:]}}, 500)
 
 
+# ============================================================ 浏览器扩展联动
+# 浏览器扩展点「完整下载」时，会 POST 一个歌曲 ID 到本机这个接口，
+# 这里把它变成一次普通的下载任务（无损 + 标签 + 封面 + 歌词）。
+# 只监听 127.0.0.1，不接受局域网访问。
+
+BRIDGE_PORT = 8765
+
+
+class BridgeHandler(BaseHTTPRequestHandler):
+    """给浏览器扩展用的极简接口：GET /ping、POST /download"""
+
+    api = None
+    server_version = "MusicDL-Bridge/1.0"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):              # noqa: A003
+        return                                      # 静音，别污染控制台
+
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Private-Network", "true")
+
+    def _json(self, code, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self._cors()
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except Exception:                           # noqa: BLE001
+            pass
+
+    def do_OPTIONS(self):                           # noqa: N802
+        self.send_response(204)
+        self._cors()
+        self.end_headers()
+
+    def do_GET(self):                               # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/ping":
+            self._json(200, {"ok": True, "app": "music-downloader",
+                             "version": VERSION, "port": BRIDGE_PORT})
+            return
+        if path == "/job":
+            jid = (qs.get("id") or [""])[0]
+            sid = (qs.get("sid") or [""])[0]
+            snap = self.api.job_snapshot(job_id=jid or None,
+                                         song_id=sid or None)
+            if snap is None:
+                self._json(404, {"ok": False, "error": "没有找到这个任务"})
+            else:
+                self._json(200, {"ok": True, "job": snap})
+            return
+        if path == "/jobs":
+            self._json(200, {"ok": True, "jobs": self.api.jobs_snapshot()})
+            return
+        if path == "/config":
+            cfg = self.api.cfg.data
+            self._json(200, {"ok": True, "config": {
+                "outputDir": cfg.get("outputDir") or "",
+                "format": cfg.get("format") or "both",
+                "writeLrc": bool(cfg.get("writeLrc", True)),
+                "browserBridge": bool(cfg.get("browserBridge", True)),
+            }})
+            return
+        self._json(404, {"ok": False, "error": "not found"})
+
+    def do_POST(self):                              # noqa: N802
+        path = self.path.split("?")[0]
+
+        if path == "/show":
+            ok = BUS.show_window()
+            self._json(200 if ok else 503, {"ok": ok})
+            return
+
+        if path == "/config":
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(min(n, 65536)) if n > 0 else b"{}"
+                data = json.loads(raw.decode("utf-8") or "{}")
+            except Exception as e:                  # noqa: BLE001
+                self._json(400, {"ok": False, "error": f"请求体不是合法 JSON：{e}"})
+                return
+            od = str(data.get("outputDir") or "").strip()
+            if od:
+                try:
+                    Path(od).mkdir(parents=True, exist_ok=True)
+                except Exception as e:              # noqa: BLE001
+                    self._json(400, {"ok": False,
+                                     "error": f"这个目录建不出来：{e}"})
+                    return
+                self.api.cfg.data["outputDir"] = od
+                self.api.cfg.save()
+                self._json(200, {"ok": True, "config": {
+                    "outputDir": od}})
+            else:
+                self._json(400, {"ok": False, "error": "outputDir 不能为空"})
+            return
+
+        if path == "/open-folder":
+            try:
+                od = self.api.cfg.data.get("outputDir") or ""
+                if od and Path(od).is_dir():
+                    os.startfile(od)                # noqa: S606
+                    self._json(200, {"ok": True})
+                else:
+                    self._json(400, {"ok": False, "error": "目录不存在"})
+            except Exception as e:                  # noqa: BLE001
+                self._json(500, {"ok": False, "error": str(e)})
+            return
+
+        if path != "/download":
+            self._json(404, {"ok": False, "error": "not found"})
+            return
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(min(n, 65536)) if n > 0 else b"{}"
+            data = json.loads(raw.decode("utf-8") or "{}")
+        except Exception as e:                      # noqa: BLE001
+            self._json(400, {"ok": False, "error": f"请求体不是合法 JSON：{e}"})
+            return
+
+        sid = str(data.get("id") or "").strip()
+        if not sid.isdigit():
+            self._json(400, {"ok": False, "error": "缺少合法的歌曲 id"})
+            return
+
+        try:
+            r = self.api.start_download({
+                "id": sid,
+                "title": data.get("title") or "",
+                "artist": data.get("artist") or "",
+            }, from_bridge=True)
+        except Exception as e:                      # noqa: BLE001
+            self._json(500, {"ok": False, "error": f"启动失败：{e}"})
+            return
+        self._json(200 if r.get("ok") else 400, r)
+
+
+class BridgeServer(ThreadingHTTPServer):
+    """Windows 上 SO_REUSEADDR 允许两个进程绑同一端口，连接会被老进程抢走，
+    表现得像「接口时好时坏」。关掉它，让重复绑定直接失败并报清楚。"""
+    allow_reuse_address = False
+    daemon_threads = True
+
+
+def start_bridge(api):
+    """后台线程开接口。失败只在控制台提示，绝不影响主程序。"""
+    try:
+        enabled = bool(api.cfg.data.get("browserBridge", True))
+    except Exception:                               # noqa: BLE001
+        enabled = True
+    if not enabled:
+        print("[bridge] 设置里已关闭浏览器联动")
+        return None
+    try:
+        BridgeHandler.api = api
+        srv = BridgeServer(("127.0.0.1", BRIDGE_PORT), BridgeHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        print(f"[bridge] 浏览器联动已就绪：http://127.0.0.1:{BRIDGE_PORT}")
+        return srv
+    except OSError as e:                            # 端口被占（可能开了两个实例）
+        print(f"[bridge] 端口 {BRIDGE_PORT} 用不了，浏览器联动不可用：{e}")
+        return None
+    except Exception as e:                          # noqa: BLE001
+        print(f"[bridge] 启动失败：{e}")
+        return None
+
+
+# ---------------------------------------------------------------- musicdl:// 协议
+
+PROTOCOL_KEY = r"Software\Classes\musicdl"
+
+
+def register_protocol():
+    """把 musicdl:// 注册到当前用户，不需要管理员权限。
+    扩展点「完整下载」时就能把本程序拉起来。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        if getattr(sys, "frozen", False):
+            cmd = f'"{sys.executable}" "%1"'
+        else:
+            cmd = f'"{sys.executable}" "{Path(__file__).resolve()}" "%1"'
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, PROTOCOL_KEY) as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ,
+                              "URL:音乐下载器 协议")
+            winreg.SetValueEx(k, "URL Protocol", 0, winreg.REG_SZ, "")
+        with winreg.CreateKey(
+                winreg.HKEY_CURRENT_USER, PROTOCOL_KEY + r"\shell\open\command") as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, cmd)
+        return True
+    except Exception as e:                          # noqa: BLE001
+        print(f"[protocol] 注册 musicdl:// 失败：{e}")
+        return False
+
+
+def parse_musicdl_url(argv):
+    """解析 musicdl:// 的动作，返回 dict 或 None。
+
+      musicdl://download?id=xxx&silent=1&dir=...   下载一首歌
+      musicdl://show                               把窗口调出来
+      musicdl://openfolder?path=...                只打开一个文件夹就退出
+    """
+    for a in argv:
+        a = str(a or "").strip().strip('"').strip("'")
+        if not a or not a.lower().startswith("musicdl:"):
+            continue
+        try:
+            q = urllib.parse.urlparse(a)
+            params = urllib.parse.parse_qs(q.query or "")
+            action = (q.netloc or q.path or "").strip("/").lower()
+
+            if action == "openfolder":
+                return {"action": "openfolder",
+                        "path": (params.get("path") or [""])[0].strip()}
+
+            if action == "show":
+                return {"action": "show"}
+
+            sid = (params.get("id") or [""])[0].strip()
+            if sid.isdigit():
+                silent = (params.get("silent") or ["0"])[0] not in (
+                    "0", "", "false", "False")
+                return {"action": "download", "song_id": sid,
+                        "silent": silent,
+                        "out_dir": (params.get("dir") or [""])[0].strip()}
+        except Exception:                           # noqa: BLE001
+            pass
+    return None
+
+
+def apply_output_dir(path_str):
+    """扩展通过协议把目录带过来了：套用它，建不出来就忽略。"""
+    if not path_str:
+        return
+    try:
+        p = Path(path_str)
+        p.mkdir(parents=True, exist_ok=True)
+        API.cfg.data["outputDir"] = str(p)
+        API.cfg.save()
+        print(f"[protocol] 输出目录已设为 {p}", flush=True)
+    except Exception as e:                          # noqa: BLE001
+        print(f"[protocol] 目录用不了，保持原设置：{e}", flush=True)
+
+
+def ask_existing_show():
+    """已经有一个实例在跑时，让它把窗口显示出来。"""
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{BRIDGE_PORT}/show",
+                                     method="POST")
+        with urllib.request.urlopen(req, timeout=3) as r:
+            return r.status == 200
+    except Exception:                               # noqa: BLE001
+        return False
+
+
 def run_serve(port, open_browser=True):
     BUS.mode = "server"
+    start_bridge(API)
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     url = f"http://127.0.0.1:{port}/"
     print(f"音乐下载器 网页模式已启动：{url}")
@@ -419,14 +716,33 @@ def run_serve(port, open_browser=True):
 
 # ============================================================ 原生窗口
 
-def run_window():
+def run_window(hidden=False, pending=None):
+    """hidden=True 时窗口不显示（扩展通过 musicdl:// 静默拉起的情形）。
+    pending=(song_id, silent) 表示启动后立刻开始这个下载。"""
     import webview
     BUS.mode = "webview"
+    start_bridge(API)
     window = webview.create_window(
         "音乐下载器", str(UI_DIR / "index.html"),
         js_api=API, width=1080, height=760, min_size=(880, 600),
-        background_color="#FCFCFD", text_select=True)
+        background_color="#FCFCFD", text_select=True,
+        hidden=bool(hidden))
     BUS.window = window
+
+    def boot():
+        time.sleep(1.2)
+        if pending:
+            sid = pending[0]
+            try:
+                r = API.start_download({"id": str(sid)}, from_bridge=True)
+                print(f"[protocol] 自动下载 {sid}: {r}", flush=True)
+                if not r.get("ok"):
+                    BUS.show_window()          # 没启动起来就让用户看到原因
+            except Exception as e:              # noqa: BLE001
+                print(f"[protocol] 自动下载失败：{e}", flush=True)
+                BUS.show_window()
+    threading.Thread(target=boot, daemon=True).start()
+
     webview.start()
     return 0
 
@@ -521,13 +837,54 @@ def main():
                     help="网页模式启动时不自动打开浏览器")
     ap.add_argument("--selftest", action="store_true",
                     help="开一次窗口做端到端自检后退出（打包回归用）")
-    args = ap.parse_args()
+    # 浏览器扩展会通过 musicdl://... 把歌递进来，argparse 不认这种参数
+    args, _unknown = ap.parse_known_args()
+
+    req = parse_musicdl_url(sys.argv[1:])
+
+    # 只打开一个文件夹：不起窗口、不开接口，打开就退出
+    if req and req.get("action") == "openfolder":
+        target = req.get("path") or ""
+        try:
+            p = Path(target)
+            if p.is_dir():
+                os.startfile(str(p))                # noqa: S606
+                return 0
+            print(f"[protocol] 目录不存在：{target}", flush=True)
+            return 1
+        except Exception as e:                      # noqa: BLE001
+            print(f"[protocol] 打开目录失败：{e}", flush=True)
+            return 1
+
+    if req and req.get("action") == "download":
+        register_protocol()
+        print(f"[protocol] 收到扩展请求：id={req['song_id']} "
+              f"silent={req.get('silent')} dir={req.get('out_dir') or '(未指定)'}",
+              flush=True)
+        apply_output_dir(req.get("out_dir") or "")
+        return run_window(hidden=bool(req.get("silent")),
+                          pending=(req["song_id"], bool(req.get("silent"))))
+
+    if req and req.get("action") == "show":
+        register_protocol()
+        print("[protocol] 收到 show 请求", flush=True)
+        if ask_existing_show():
+            return 0
+        return run_window()
+
     if args.selftest:
         return run_selftest()
     if args.serve:
         run_serve(args.serve, open_browser=not args.no_open)
-    else:
-        return run_window()
+        return 0
+
+    # 已经有实例在跑（可能是扩展静默拉起来、窗口隐藏着）→ 把它叫出来
+    if ask_existing_show():
+        print("[protocol] 已有实例在运行，已把它的窗口显示出来")
+        return 0
+
+    register_protocol()
+    return run_window()
 
 
 if __name__ == "__main__":
