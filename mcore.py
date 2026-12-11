@@ -1102,6 +1102,8 @@ class Job:
         self.error = None
         self.channel = ""
         self.level = ""
+        # 三条并发线的状态（key -> {label, state, detail}），界面和扩展共用
+        self.tasks = {}
 
     def _ev(self, **kw):
         kw["jobId"] = self.id
@@ -1122,6 +1124,24 @@ class Job:
                 info = kw.get("info") or {}
                 self.channel = info.get("channel") or ""
                 self.level = info.get("level") or ""
+            elif t == "tasks":
+                for it in kw.get("items") or []:
+                    self.tasks[it.get("key")] = {
+                        "label": it.get("label") or "",
+                        "state": it.get("state") or "waiting",
+                        "detail": it.get("detail") or "",
+                    }
+            elif t == "task":
+                k = kw.get("key")
+                if k:
+                    cur = self.tasks.setdefault(
+                        k, {"label": "", "state": "waiting", "detail": ""})
+                    if kw.get("label"):
+                        cur["label"] = kw["label"]
+                    if kw.get("state"):
+                        cur["state"] = kw["state"]
+                    if kw.get("detail") is not None:
+                        cur["detail"] = kw["detail"]
         except Exception:                              # noqa: BLE001
             pass
         self.emit(kw)
@@ -1140,6 +1160,7 @@ class Job:
             "channel": self.channel,
             "level": self.level,
             "error": self.error,
+            "tasks": [dict(key=k, **v) for k, v in self.tasks.items()],
         }
 
     def stage(self, text, step=None, total_steps=None):
@@ -1149,13 +1170,22 @@ class Job:
         self._ev(type="warn", text=text, hint=hint)
 
     def run(self):
+        """并发执行。
+
+        元数据是后面所有任务的输入，只能先取；拿到之后三条线同时跑：
+            · 歌词（含时间轴）
+            · iTunes → 封面
+            · 音源解析 → 音频下载
+        音频下完如果封面/歌词还没好，就等它们（界面会显示「等待封面与歌词」），
+        最后再打标签。总耗时从「相加」变成「取最大值」。
+        """
         cfg = self.cfg
         self.status = "running"
         self._ev(type="status", status="running")
         try:
             sid = str(self.song["id"])
 
-            # 1) 元数据
+            # ---- 阶段 1：元数据（后续全部任务都依赖它）----
             self.stage("获取歌曲信息…", 1, 6)
             detail = song_detail(sid)
             # 协议拉起时 song 里只有 id，把真实歌名回填，
@@ -1169,109 +1199,190 @@ class Job:
                 "vip": detail.get("fee") in (1, 4),
             })
 
-            # 2) iTunes 补全
-            self.stage("匹配 iTunes 高清封面与流派…", 2, 6)
-            it = itunes_lookup(detail["title"], detail["artist"])
-            if it:
-                self._ev(type="itunes", info={
-                    "genre": it.get("primaryGenreName", ""),
-                    "track": f"{it.get('trackNumber')}/{it.get('trackCount')}",
-                    "score": it.get("_score"),
-                })
-            else:
-                self.warn("iTunes 没有匹配到这张专辑，封面和流派将只用网易云的数据")
+            want_lrc = bool(cfg.data.get("embedLyrics", True)
+                            or cfg.data.get("writeLrc", True))
+            want_cover = bool(cfg.data.get("embedCover", True))
 
-            # 3) 歌词
-            lrc = lrc_orig = ""
-            sylt = []
-            if cfg.data.get("embedLyrics", True) or cfg.data.get("writeLrc", True):
-                self.stage("抓取歌词时间轴…", 3, 6)
+            # ---- 声明三条并发的线，界面立刻显示三行 ----
+            self._ev(type="tasks", items=[
+                {"key": "lyric", "label": "正在抓取歌词和时间轴…",
+                 "state": "running" if want_lrc else "skipped"},
+                {"key": "cover", "label": "正在抓取封面…",
+                 "state": "running" if want_cover else "skipped"},
+                {"key": "audio", "label": "正在解析音源…", "state": "running"},
+            ])
+
+            box = {"itunes": None, "cover": None, "cover_mime": None,
+                   "cover_desc": "已跳过", "lrc": "", "lrc_orig": "", "sylt": []}
+            ev_cover = threading.Event()      # 封面（含 iTunes）就绪
+            ev_lyric = threading.Event()      # 歌词就绪
+            lock = threading.Lock()
+
+            def task(key, state, label="", detail=""):
+                self._ev(type="task", key=key, state=state,
+                         label=label, detail=detail)
+
+            # ================= 线 1：iTunes → 封面 =================
+            def lane_cover():
                 try:
+                    if not want_cover:
+                        task("cover", "skipped", "封面", "设置里关闭了")
+                        return
+                    task("cover", "running", "正在抓取封面…")
+                    it = None
+                    try:
+                        it = itunes_lookup(detail["title"], detail["artist"])
+                    except Exception as e:              # noqa: BLE001
+                        self.warn(f"iTunes 查询失败：{e}")
+                    box["itunes"] = it
+                    if it:
+                        self._ev(type="itunes", info={
+                            "genre": it.get("primaryGenreName", ""),
+                            "track": f"{it.get('trackNumber')}/{it.get('trackCount')}",
+                            "score": it.get("_score"),
+                        })
+                    try:
+                        cover, mime, desc = fetch_cover(
+                            detail, it, cfg.data.get("coverSource", "best"),
+                            cfg.data.get("coverMax", 1200))
+                        box["cover"] = cover
+                        box["cover_mime"] = mime
+                        box["cover_desc"] = desc
+                        self._ev(type="cover", info={
+                            "desc": desc,
+                            "kb": round(len(cover) / 1024) if cover else 0})
+                        task("cover", "done", "封面", desc)
+                    except Exception as e:              # noqa: BLE001
+                        self.warn(f"封面获取失败：{e}")
+                        task("cover", "failed", "封面", "获取失败")
+                except Exception as e:                  # noqa: BLE001
+                    self.warn(f"封面线程异常：{e}")
+                    task("cover", "failed", "封面", str(e)[:40])
+                finally:
+                    ev_cover.set()
+
+            # ================= 线 2：歌词 =================
+            def lane_lyric():
+                try:
+                    if not want_lrc:
+                        task("lyric", "skipped", "歌词", "设置里关闭了")
+                        return
+                    task("lyric", "running", "正在抓取歌词和时间轴…")
                     lrc, lrc_orig, sylt = fetch_lyric(sid)
+                    box["lrc"], box["lrc_orig"], box["sylt"] = lrc, lrc_orig, sylt
                     if sylt:
                         tr = lrc.count("\n") - lrc_orig.count("\n")
                         self._ev(type="lyric", info={
-                            "lines": len(sylt),
-                            "translated": max(tr, 0)})
+                            "lines": len(sylt), "translated": max(tr, 0)})
+                        extra = f"，译文 {max(tr, 0)} 行" if tr > 0 else ""
+                        task("lyric", "done", "歌词时间轴", f"{len(sylt)} 行{extra}")
                     else:
                         self.warn("这首歌没有时间轴歌词（纯音乐或冷门曲目）")
+                        task("lyric", "done", "歌词时间轴", "无时间轴（纯音乐？）")
                 except MusicError as e:
                     self.warn(f"歌词获取失败：{e.message}")
+                    task("lyric", "failed", "歌词", e.message)
+                except Exception as e:                  # noqa: BLE001
+                    self.warn(f"歌词线程异常：{e}")
+                    task("lyric", "failed", "歌词", str(e)[:40])
+                finally:
+                    ev_lyric.set()
 
-            # 4) 封面
-            cover = cover_mime = None
-            cover_desc = "已跳过"
-            if cfg.data.get("embedCover", True):
-                self.stage("挑选最清晰的封面…", 4, 6)
-                try:
-                    cover, cover_mime, cover_desc = fetch_cover(
-                        detail, it, cfg.data.get("coverSource", "best"),
-                        cfg.data.get("coverMax", 1200))
-                    self._ev(type="cover", info={"desc": cover_desc,
-                                                 "kb": round(len(cover) / 1024) if cover else 0})
-                except Exception as e:                 # noqa: BLE001
-                    self.warn(f"封面获取失败：{e}")
+            # ================= 线 3：音源 → 下载 → 打标签 =================
+            def lane_audio():
+                fmt = cfg.data.get("format", "both")
+                wants = ["flac", "mp3"] if fmt == "both" else [fmt]
+                stem = san(f"{detail['artist']} - {detail['title']}")
+                outdir = Path(cfg.data.get("outputDir") or DEFAULT_OUT).expanduser()
+                outdir.mkdir(parents=True, exist_ok=True)
 
-            meta = build_meta(detail, it, "music.163.com")
-            meta["comment"] = (f"网易云音乐 ID {sid} | "
-                               f"https://music.163.com/#/song?id={sid}")
-
-            # 5) 音频
-            fmt = cfg.data.get("format", "both")
-            wants = ["flac", "mp3"] if fmt == "both" else [fmt]
-            stem = san(f"{detail['artist']} - {detail['title']}")
-            outdir = Path(cfg.data.get("outputDir") or DEFAULT_OUT).expanduser()
-            outdir.mkdir(parents=True, exist_ok=True)
-            ctx = 0
-            for want in wants:
-                ctx += 1
-                self.stage(f"解析 {want.upper()} 音源…", 5, 6 + len(wants))
-                res = resolve_audio(sid, want, cfg,
-                                    cookie=cfg.active_cookie(),
-                                    keyword=f"{detail['title']} {detail['artist']}",
-                                    log=lambda m: self.warn(m))
-                ext = res["ext"]
-                dest = outdir / f"{stem}.{ext}"
-                self._ev(type="channel", info={
-                    "ext": ext, "channel": res["channel"],
-                    "level": res["level_cn"]})
-                self.stage(f"下载 {res['level_cn']}…", 5, 6 + len(wants))
-
-                last = {"t": 0}
-
-                def prog(done, total, speed):
-                    now = time.time()
-                    if now - last["t"] < 0.25 and (not total or done < total):
+                for want in wants:
+                    if self.cancel.is_set():
                         return
-                    last["t"] = now
-                    eta = ((total - done) / speed) if (speed > 0 and total) else 0
-                    self._ev(type="progress", ext=ext, done=done, total=total,
-                             speed=speed, eta=eta)
+                    task("audio", "running", f"正在解析 {want.upper()} 音源…")
+                    res = resolve_audio(
+                        sid, want, cfg, cookie=cfg.active_cookie(),
+                        keyword=f"{detail['title']} {detail['artist']}",
+                        log=lambda m: self.warn(m))
+                    ext = res["ext"]
+                    dest = outdir / f"{stem}.{ext}"
+                    self._ev(type="channel", info={
+                        "ext": ext, "channel": res["channel"],
+                        "level": res["level_cn"]})
+                    task("audio", "running", f"正在下载歌曲（{res['level_cn']}）…")
+                    self.stage(f"下载 {res['level_cn']}…", 5, 6 + len(wants))
 
-                n = download_file(res["url"], dest,
-                                  referer="https://music.163.com/",
-                                  cookie=cfg.active_cookie() if res["channel"] == "official" else None,
-                                  on_progress=prog, cancel=self.cancel)
+                    last = {"t": 0}
 
-                # 6) 打标签（把实际走的音源通道记进 TXXX:SOURCE）
-                self.stage(f"写入标签与封面（{ext.upper()}）…", 6, 6 + len(wants))
-                meta["source"] = f"music.163.com / {res['channel']}"
-                try:
-                    if ext == "mp3":
-                        tag_mp3(dest, meta, cover, cover_mime, lrc, sylt)
-                    else:
-                        tag_flac(dest, meta, cover, cover_mime, lrc, lrc_orig)
-                except Exception as e:                 # noqa: BLE001
-                    self.warn(f"标签写入失败：{e}（音频文件本身没问题）")
+                    def prog(done, total, speed):
+                        now = time.time()
+                        if now - last["t"] < 0.25 and (not total or done < total):
+                            return
+                        last["t"] = now
+                        eta = ((total - done) / speed) if (speed > 0 and total) else 0
+                        self._ev(type="progress", ext=ext, done=done, total=total,
+                                 speed=speed, eta=eta)
 
-                if lrc and cfg.data.get("writeLrc", True):
-                    dest.with_suffix(".lrc").write_text(lrc, encoding="utf-8")
+                    n = download_file(res["url"], dest,
+                                      referer="https://music.163.com/",
+                                      cookie=(cfg.active_cookie()
+                                              if res["channel"] == "official" else None),
+                                      on_progress=prog, cancel=self.cancel)
 
-                self.files.append(str(dest))
-                self._ev(type="file", ext=ext, path=str(dest), size=n,
-                         level=res["level_cn"], channel=res["channel"],
-                         cover=cover_desc, lyricLines=len(sylt),
-                         tagged=bool(cover or lrc))
+                    # 音频可能比封面/歌词先下完，这里等它们。
+                    # 加超时兜底：万一某条线卡住，也不能让整个任务永远挂着——
+                    # 到点就用现有的结果打标签（最多是少个封面/歌词）。
+                    if not (ev_cover.is_set() and ev_lyric.is_set()):
+                        task("audio", "running", "音频已下完，等待封面与歌词…")
+                    if not ev_cover.wait(timeout=90):
+                        self.warn("等待封面超时（90 秒），先用已有信息打标签")
+                    if not ev_lyric.wait(timeout=30):
+                        self.warn("等待歌词超时，先用已有信息打标签")
+
+                    self.stage(f"写入标签与封面（{ext.upper()}）…", 6, 6 + len(wants))
+                    task("audio", "running", f"正在写入标签（{ext.upper()}）…")
+
+                    with lock:
+                        meta = build_meta(detail, box["itunes"], "music.163.com")
+                    meta["comment"] = (f"网易云音乐 ID {sid} | "
+                                       f"https://music.163.com/#/song?id={sid}")
+                    meta["source"] = f"music.163.com / {res['channel']}"
+                    try:
+                        if ext == "mp3":
+                            tag_mp3(dest, meta, box["cover"], box["cover_mime"],
+                                    box["lrc"], box["sylt"])
+                        else:
+                            tag_flac(dest, meta, box["cover"], box["cover_mime"],
+                                     box["lrc"], box["lrc_orig"])
+                    except Exception as e:              # noqa: BLE001
+                        self.warn(f"标签写入失败：{e}（音频文件本身没问题）")
+
+                    if box["lrc"] and cfg.data.get("writeLrc", True):
+                        dest.with_suffix(".lrc").write_text(box["lrc"], encoding="utf-8")
+
+                    self.files.append(str(dest))
+                    self._ev(type="file", ext=ext, path=str(dest), size=n,
+                             level=res["level_cn"], channel=res["channel"],
+                             cover=box["cover_desc"], lyricLines=len(box["sylt"]),
+                             tagged=bool(box["cover"] or box["lrc"]))
+                task("audio", "done", "歌曲文件",
+                     "、".join(Path(f).suffix[1:].upper() for f in self.files) or "完成")
+
+            # ================= 三条线一起起跑 =================
+            threads = [
+                threading.Thread(target=lane_cover, daemon=True),
+                threading.Thread(target=lane_lyric, daemon=True),
+                threading.Thread(target=lane_audio, daemon=True),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            if self.cancel.is_set():
+                self.status = "cancelled"
+                self._ev(type="status", status="cancelled")
+                return self.status
 
             self.status = "done"
             self._ev(type="status", status="done", files=self.files)

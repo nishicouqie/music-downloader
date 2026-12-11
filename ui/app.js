@@ -40,14 +40,27 @@ async function call(method, ...args) {
     });
     return await r.json();
   }
-  return await window.pywebview.api[method](...args);
+  // pywebview 注入 api 有竞态：冷启动时可能还没挂上就调用了。
+  // 等到「这个具体方法」可用为止，别直接抛 "is not a function"。
+  let api = window.pywebview && window.pywebview.api;
+  if (!api || typeof api[method] !== 'function') {
+    await waitForBridge(12000, method);
+    api = window.pywebview && window.pywebview.api;
+  }
+  if (!api || typeof api[method] !== 'function') {
+    throw new Error('桥接还没就绪（' + method + '），请稍候重试');
+  }
+  return await api[method](...args);
 }
 
-/** pywebview 的 pywebviewready 时机不总是可靠，轮询等桥接就绪 */
-async function waitForBridge(timeout = 15000) {
+/** pywebview 的 pywebviewready 时机不总是可靠。
+ *  注意：window.pywebview.api 可能出现得比它的方法更早，
+ *  所以要等到「这个具体方法能调用」才算就绪，光有 api 对象不够。 */
+async function waitForBridge(timeout = 15000, method = null) {
   const t0 = Date.now();
   while (Date.now() - t0 < timeout) {
-    if (window.pywebview && window.pywebview.api) return true;
+    const api = window.pywebview && window.pywebview.api;
+    if (api && (!method || typeof api[method] === 'function')) return true;
     await new Promise(r => setTimeout(r, 80));
   }
   return false;
@@ -385,6 +398,7 @@ function createJob(id, song) {
       </div>
     </div>
     <div class="job-body">
+      <div class="tasks" hidden></div>
       <div class="stage" hidden>
         <span class="spin"></span><span class="stage-text"></span>
         <span class="steps" style="margin-left:auto"></span>
@@ -399,12 +413,14 @@ function createJob(id, song) {
     id, song, status: 'running', stage: '', step: 0, totalSteps: STEPS,
     progress: {}, notes: [], files: [], error: null,
     meta: null, cover: null, lyric: null, itunes: null, channels: [],
+    tasks: [],
   };
   const refs = {
     el,
     title: el.querySelector('.job-title'),
     sub: el.querySelector('.job-sub'),
     side: el.querySelector('.job-side'),
+    tasks: el.querySelector('.tasks'),
     stage: el.querySelector('.stage'),
     stageText: el.querySelector('.stage-text'),
     steps: el.querySelector('.steps'),
@@ -470,6 +486,25 @@ pushHandler = function (evt) {
       }
       break;
 
+    // 三条并发线：先声明全部，再逐个更新
+    case 'tasks':
+      data.tasks = (evt.items || []).map((it) => ({ ...it }));
+      renderTasks(j);
+      break;
+
+    case 'task': {
+      let row = data.tasks.find((t) => t.key === evt.key);
+      if (!row) {
+        row = { key: evt.key, label: evt.label || '', state: 'running', detail: '' };
+        data.tasks.push(row);
+      }
+      if (evt.label) row.label = evt.label;
+      if (evt.state) row.state = evt.state;
+      if (evt.detail !== undefined) row.detail = evt.detail;
+      renderTasks(j);
+      break;
+    }
+
     case 'meta':
       data.meta = evt.meta;
       refs.title.textContent = evt.meta.title;
@@ -517,6 +552,33 @@ function renderSteps(j) {
   Array.from(refs.steps.children).forEach((el, i) => {
     el.className = i < data.step - 1 ? 'ok' : (i === data.step - 1 ? 'on' : '');
   });
+}
+
+/* 三条并发线的状态标记。
+ * 注意：标记用 tk-mk-*，状态用 tk-*，两者不能重名——
+ * 否则标记的 width:12px 会作用到整行，把文字裁掉。 */
+const TASK_MARK = {
+  running: '<span class="tk-mk tk-mk-running"></span>',
+  waiting: '<span class="tk-mk tk-mk-waiting"></span>',
+  done: '<span class="tk-mk tk-mk-done">✓</span>',
+  failed: '<span class="tk-mk tk-mk-failed">✕</span>',
+  skipped: '<span class="tk-mk tk-mk-skipped">–</span>',
+};
+
+function renderTasks(j) {
+  const { data, refs } = j;
+  if (!data.tasks.length) {
+    refs.tasks.hidden = true;
+    return;
+  }
+  refs.tasks.hidden = false;
+  refs.tasks.innerHTML = data.tasks.map((t) => {
+    const mark = TASK_MARK[t.state] || TASK_MARK.waiting;
+    const cls = 'tk tk-' + (t.state || 'waiting');
+    const detail = t.detail
+      ? `<span class="tk-detail">${esc(t.detail)}</span>` : '';
+    return `<div class="${cls}">${mark}<span class="tk-label">${esc(t.label || '')}</span>${detail}</div>`;
+  }).join('');
 }
 
 function renderProgress(j) {

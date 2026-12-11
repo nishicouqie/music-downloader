@@ -29,7 +29,7 @@ import mcore as M
 from mcore import Config, Job, MusicError
 
 APP_DIR = Path(__file__).resolve().parent
-VERSION = "2.8"
+VERSION = "2.9"
 
 
 def _res_dir():
@@ -84,10 +84,14 @@ class Bus:
             return False
 
     def push(self, evt):
+        """多条并发线会同时往界面推事件，evaluate_js 不是线程安全的，
+        所以这里整体串行化。"""
         if self.mode == "webview" and self.window is not None:
             try:
                 payload = json.dumps(evt, ensure_ascii=False)
-                self.window.evaluate_js(f"window.__push && window.__push({payload})")
+                with self.lock:
+                    self.window.evaluate_js(
+                        f"window.__push && window.__push({payload})")
                 return
             except Exception:                          # noqa: BLE001
                 pass
